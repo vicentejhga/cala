@@ -256,7 +256,6 @@ impl Balances {
         skip(self, op),
         fields(
             journal_id = %journal_id,
-            parent_account_id = %parent_account_id,
             member_id = %member_id,
         ),
         err(level = "warn")
@@ -265,11 +264,10 @@ impl Balances {
         &self,
         op: &mut impl es_entity::AtomicOperation,
         journal_id: JournalId,
-        parent_account_id: AccountId,
         member_id: AccountId,
     ) -> Result<bool, BalanceError> {
         self.repo
-            .member_has_balance_history_in_op(op, journal_id, parent_account_id, member_id)
+            .member_has_balance_history_in_op(op, journal_id, member_id)
             .await
     }
 

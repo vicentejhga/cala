@@ -208,7 +208,6 @@ impl AccountSets {
             op,
             account_set_id,
             account_set.values().journal_id,
-            AccountId::from(&account_set.id()),
             member_id,
         )
         .await?;
@@ -236,21 +235,21 @@ impl AccountSets {
     /// past unprocessed history of *other* members), and the symmetric
     /// remove case has no safe unfold path either, so we forbid both.
     ///
-    /// The check itself is run under exclusive locks on the parent set
-    /// and the candidate member in the EC-set lock namespace, so the
-    /// existence query reflects committed state even with concurrent
-    /// posters in flight.
+    /// The check itself is run under an exclusive lock on the candidate
+    /// member in the EC-set lock namespace (the parent is deliberately
+    /// not locked — see `BalanceRepo::member_has_balance_history_in_op`),
+    /// so the existence query reflects committed state even with
+    /// concurrent posters in flight.
     async fn assert_member_history_empty_in_op(
         &self,
         op: &mut impl es_entity::AtomicOperation,
         account_set_id: AccountSetId,
         journal_id: JournalId,
-        target_account_id: AccountId,
         member_id: AccountId,
     ) -> Result<(), AccountSetError> {
         if self
             .balances
-            .member_has_balance_history_in_op(op, journal_id, target_account_id, member_id)
+            .member_has_balance_history_in_op(op, journal_id, member_id)
             .await?
         {
             return Err(AccountSetError::MemberHasBalanceHistory {
@@ -318,7 +317,6 @@ impl AccountSets {
             op,
             account_set_id,
             account_set.values().journal_id,
-            AccountId::from(&account_set.id()),
             member_id,
         )
         .await?;

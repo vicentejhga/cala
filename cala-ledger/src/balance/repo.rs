@@ -450,11 +450,9 @@ impl BalanceRepo {
         Ok(())
     }
 
-    /// Under a SHARED lock on `parent_account_id` and an EXCLUSIVE
-    /// lock on `member_id` (both in the 2-arg EC-set lock namespace,
-    /// acquired in a single canonically-ordered SQL statement), return
-    /// `true` iff `member_id` has any row in `cala_balance_history`
-    /// for `journal_id`.
+    /// Under an EXCLUSIVE lock on `member_id` (2-arg EC-set lock
+    /// namespace), return `true` iff `member_id` has any row in
+    /// `cala_balance_history` for `journal_id`.
     ///
     /// The EXCLUSIVE on the member is what makes the existence check
     /// stable: any in-flight poster on `member_id` takes SHARED on it
@@ -462,13 +460,20 @@ impl BalanceRepo {
     /// our EXCLUSIVE, so committed state is fully visible by the time
     /// the `EXISTS` runs.
     ///
-    /// The parent lock is SHARED because the only thing it needs to
-    /// coordinate is add-vs-recalc on the same set: recalc takes
-    /// EXCLUSIVE on the parent, so SHARED/EXCLUSIVE still serializes
-    /// those two. SHARED/SHARED is compatible with concurrent
-    /// posters on the same parent, which is what keeps multi-call
-    /// `add_member_in_op` transactions from contending with posters
-    /// on hot parent sets.
+    /// Deliberately NO lock on the parent set. The watermark-safety
+    /// invariant (see the `balance` module doc) is carried entirely by
+    /// posters' SHARED ancestor locks vs the fold's EXCLUSIVE set
+    /// locks; this guard writes no history, and a member admitted here
+    /// is guaranteed history-free, so any entry it receives later gets
+    /// a seq strictly greater than every watermark computed before the
+    /// membership committed — a concurrent fold has nothing to clip.
+    /// Locking the parent would also reintroduce a deadlock: a
+    /// transaction issuing several `add_member_in_op` calls accumulates
+    /// parent locks across statements in caller-chosen order, which can
+    /// invert against the fold's single canonically-ordered batch
+    /// acquisition. With only the member locked, every multi-key
+    /// acquirer of set-account locks (posters, fold) is a single sorted
+    /// statement, so lock-order inversion is impossible by construction.
     #[instrument(
         name = "cala_ledger.balances.member_has_balance_history_in_op",
         skip_all,
@@ -478,23 +483,14 @@ impl BalanceRepo {
         &self,
         op: &mut impl es_entity::AtomicOperation,
         journal_id: JournalId,
-        parent_account_id: AccountId,
         member_id: AccountId,
     ) -> Result<bool, BalanceError> {
         sqlx::query!(
             r#"
-            SELECT
-                CASE WHEN v.account_id = $2 THEN
-                    pg_advisory_xact_lock($1::int4, hashtext(v.account_id::text))
-                ELSE
-                    pg_advisory_xact_lock_shared($1::int4, hashtext(v.account_id::text))
-                END
-            FROM UNNEST($3::uuid[]) AS v(account_id)
-            ORDER BY v.account_id
+            SELECT pg_advisory_xact_lock($1::int4, hashtext($2::uuid::text))
             "#,
             EC_SET_LOCK_CLASS,
             member_id as AccountId,
-            &[parent_account_id, member_id] as &[AccountId],
         )
         .execute(op.as_executor())
         .await?;
