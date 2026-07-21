@@ -1,43 +1,148 @@
 //! Streaming catch-up for eventually-consistent account-set balances.
 //!
-//! [`EcSyncHandler`] consumes the persistent outbox stream (hosted as a
-//! unique background job, see [`obix::Outbox::register_event_handler`]).
-//! Every [`OutboxEventPayload::EntryCreated`] marks the EC account sets that
-//! transitively contain the entry's account as needing catch-up; the handler
-//! then folds any outstanding member history into those sets inside the same
-//! database operation that advances the job's outbox checkpoint, so a crash
-//! at any point replays the event instead of losing it.
+//! A unique background job consumes the persistent outbox stream: every
+//! [`OutboxEventPayload::EntryCreated`] marks the EC account sets that
+//! transitively contain the entry's account as needing catch-up, and the
+//! job folds any outstanding member history into those sets inside the
+//! same database operation that advances its outbox checkpoint — a crash
+//! at any point replays the event instead of losing it, and replays are
+//! idempotent no-ops thanks to the watermark-based fold.
 //!
-//! The fold itself is watermark-based and idempotent: replaying an event
-//! whose deltas were already folded is a no-op.
+//! The runner mirrors obix's stock `OutboxEventJobRunner`, with one
+//! addition: on the very first run (no checkpoint yet) it does not replay
+//! the whole outbox backlog. Instead it captures the current outbox head,
+//! folds **all** EC sets up to "now" via the watermark catch-up, and
+//! starts streaming from the captured head. Capturing the head *before*
+//! the catch-up means events can overlap (harmless, idempotent) but can
+//! never fall in a gap (silent staleness).
 
-use crate::outbox::OutboxEventPayload;
+use async_trait::async_trait;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+
+use job::{
+    CurrentJob, Job, JobCompletion, JobInitializer, JobRunner, JobSpawner, JobType, RetrySettings,
+};
+
+use crate::outbox::{CalaMailboxTables, ObixOutbox, OutboxEventPayload};
 
 use super::AccountSets;
 
-pub(crate) struct EcSyncHandler {
+pub(crate) const EC_SYNC_JOB_TYPE: JobType = JobType::new("ec_balance_sync");
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct EcSyncJobData {}
+
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+struct EcSyncJobState {
+    sequence: obix::EventSequence,
+}
+
+pub(crate) struct EcSyncJobInitializer {
+    outbox: ObixOutbox,
     account_sets: AccountSets,
 }
 
-impl EcSyncHandler {
-    pub(crate) fn new(account_sets: &AccountSets) -> Self {
+impl EcSyncJobInitializer {
+    pub(crate) fn new(outbox: &ObixOutbox, account_sets: &AccountSets) -> Self {
         Self {
+            outbox: outbox.clone(),
             account_sets: account_sets.clone(),
         }
     }
 }
 
-impl obix::OutboxEventHandler<OutboxEventPayload> for EcSyncHandler {
-    async fn handle_persistent(
+impl JobInitializer for EcSyncJobInitializer {
+    type Config = EcSyncJobData;
+
+    fn job_type(&self) -> JobType {
+        EC_SYNC_JOB_TYPE
+    }
+
+    fn retry_on_error_settings(&self) -> RetrySettings {
+        RetrySettings::repeat_indefinitely()
+    }
+
+    fn init(
         &self,
-        op: &mut es_entity::DbOp<'_>,
-        event: &obix::out::PersistentOutboxEvent<OutboxEventPayload>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(OutboxEventPayload::EntryCreated { entry }) = &event.payload {
-            self.account_sets
-                .sync_ec_balances_in_op(op, entry.journal_id, &[entry.account_id])
-                .await?;
+        _job: &Job,
+        _spawner: JobSpawner<Self::Config>,
+    ) -> Result<Box<dyn JobRunner>, Box<dyn std::error::Error>> {
+        Ok(Box::new(EcSyncJobRunner {
+            outbox: self.outbox.clone(),
+            account_sets: self.account_sets.clone(),
+        }))
+    }
+}
+
+struct EcSyncJobRunner {
+    outbox: ObixOutbox,
+    account_sets: AccountSets,
+}
+
+impl EcSyncJobRunner {
+    #[tracing::instrument(name = "cala_ledger.ec_sync.bootstrap", skip_all)]
+    async fn bootstrap(
+        &self,
+        current_job: &mut CurrentJob,
+    ) -> Result<EcSyncJobState, Box<dyn std::error::Error>> {
+        use obix::MailboxTables;
+        let head = CalaMailboxTables::highest_known_persistent_sequence(current_job.pool()).await?;
+        self.account_sets.catch_up_all_ec_balances().await?;
+        let state = EcSyncJobState { sequence: head };
+        current_job.update_execution_state(state).await?;
+        Ok(state)
+    }
+}
+
+#[async_trait]
+impl JobRunner for EcSyncJobRunner {
+    async fn run(
+        &self,
+        mut current_job: CurrentJob,
+    ) -> Result<JobCompletion, Box<dyn std::error::Error>> {
+        let mut state = match current_job.execution_state::<EcSyncJobState>()? {
+            Some(state) => state,
+            None => self.bootstrap(&mut current_job).await?,
+        };
+
+        let mut stream = self.outbox.listen_all(Some(state.sequence));
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = current_job.shutdown_requested() => {
+                    return Ok(JobCompletion::RescheduleNow);
+                }
+                event = stream.next() => {
+                    match event {
+                        Some(obix::out::OutboxEvent::Persistent(event)) => {
+                            let mut op = es_entity::DbOp::init_with_clock(
+                                current_job.pool(),
+                                current_job.clock(),
+                            )
+                            .await?;
+                            if let Some(OutboxEventPayload::EntryCreated { entry }) = &event.payload
+                            {
+                                self.account_sets
+                                    .sync_ec_balances_in_op(
+                                        &mut op,
+                                        entry.journal_id,
+                                        &[entry.account_id],
+                                    )
+                                    .await?;
+                            }
+                            state.sequence = event.sequence;
+                            current_job
+                                .update_execution_state_in_op(&mut op, &state)
+                                .await?;
+                            op.commit().await?;
+                        }
+                        Some(obix::out::OutboxEvent::Ephemeral(_)) => {}
+                        None => return Ok(JobCompletion::RescheduleNow),
+                    }
+                }
+            }
         }
-        Ok(())
     }
 }

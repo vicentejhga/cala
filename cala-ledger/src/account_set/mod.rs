@@ -10,7 +10,7 @@ use tracing::instrument;
 
 use crate::{account::*, balance::*, outbox::*, primitives::JournalId};
 
-pub(crate) use ec_sync::EcSyncHandler;
+pub(crate) use ec_sync::EcSyncJobInitializer;
 pub use entity::*;
 use error::*;
 use repo::*;
@@ -736,6 +736,58 @@ impl AccountSets {
         self.balances
             .recalculate_account_set_balances_batch_in_op(op, journal_id, &set_ids)
             .await?;
+        Ok(())
+    }
+
+    /// Fold any outstanding member history into **all** eventually-consistent
+    /// account sets, page by page.
+    ///
+    /// Used by the sync job's bootstrap to bring every EC set up to "now"
+    /// without replaying the outbox backlog. Each page commits in its own
+    /// transaction so the catch-up never holds one giant transaction open,
+    /// and the watermark-based fold makes re-runs idempotent.
+    #[instrument(
+        name = "cala_ledger.account_sets.catch_up_all_ec_balances",
+        skip(self),
+        err(level = "warn")
+    )]
+    pub(crate) async fn catch_up_all_ec_balances(&self) -> Result<(), AccountSetError> {
+        const EC_CATCH_UP_PAGE_SIZE: usize = 25;
+
+        let mut after = None;
+        loop {
+            let page = self
+                .repo
+                .list_eventually_consistent_ids(es_entity::PaginatedQueryArgs {
+                    first: EC_CATCH_UP_PAGE_SIZE,
+                    after,
+                })
+                .await?;
+            if !page.entities.is_empty() {
+                let mut op = self.repo.begin_op_with_clock(&self.clock).await?;
+                let sets = self
+                    .repo
+                    .find_all_in_op::<AccountSet>(&mut op, &page.entities)
+                    .await?;
+                let mut by_journal: HashMap<JournalId, Vec<AccountSetId>> = HashMap::new();
+                for (id, set) in sets {
+                    by_journal
+                        .entry(set.values().journal_id)
+                        .or_default()
+                        .push(id);
+                }
+                for (journal_id, set_ids) in by_journal {
+                    self.balances
+                        .recalculate_account_set_balances_batch_in_op(&mut op, journal_id, &set_ids)
+                        .await?;
+                }
+                op.commit().await?;
+            }
+            if !page.has_next_page {
+                break;
+            }
+            after = page.end_cursor;
+        }
         Ok(())
     }
 }

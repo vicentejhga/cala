@@ -83,15 +83,12 @@ impl CalaLedger {
                     .expect("job config is valid by construction"),
             )
             .await?;
-            publisher
-                .inner()
-                .register_event_handler(
-                    &mut jobs,
-                    obix::OutboxEventJobConfig::new(job::JobType::new("ec_balance_sync")),
-                    crate::account_set::EcSyncHandler::new(&account_sets),
-                )
-                .await
-                .map_err(LedgerError::EcSyncInit)?;
+            jobs.add_initializer(crate::account_set::EcSyncJobInitializer::new(
+                publisher.inner(),
+                &account_sets,
+            ))
+            .spawn_unique(job::JobId::new(), Default::default())
+            .await?;
             jobs.start_poll().await?;
             Some(jobs)
         } else {

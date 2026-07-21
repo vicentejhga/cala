@@ -36,8 +36,6 @@ pub enum LedgerError {
     VelocityError(#[from] VelocityError),
     #[error("LedgerError - JobError: {0}")]
     JobError(#[from] job::error::JobError),
-    #[error("LedgerError - EcSyncInit: {0}")]
-    EcSyncInit(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<sqlx::Error> for LedgerError {
