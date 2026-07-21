@@ -10,6 +10,8 @@ pub struct CalaLedgerConfig {
     pub(super) max_connections: Option<u32>,
     #[builder(default)]
     pub(super) exec_migrations: bool,
+    #[builder(default = "true")]
+    pub(super) exec_ec_sync: bool,
     #[builder(setter(into, strip_option), default)]
     pub(super) pool: Option<sqlx::PgPool>,
     #[builder(setter(into), default = "Clock::handle().clone()")]

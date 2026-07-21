@@ -35,6 +35,7 @@ pub struct CalaLedger {
     velocities: Velocities,
     balances: Balances,
     publisher: OutboxPublisher,
+    jobs: Option<job::Jobs>,
 }
 
 impl CalaLedger {
@@ -72,6 +73,22 @@ impl CalaLedger {
         let balances = Balances::new(&pool, &publisher, &journals);
         let velocities = Velocities::new(&pool, &clock);
         let account_sets = AccountSets::new(&pool, &publisher, &accounts, &balances, &clock);
+
+        let jobs = if config.exec_ec_sync {
+            let mut jobs = job::Jobs::init(
+                job::JobSvcConfig::builder()
+                    .pool(pool.clone())
+                    .clock(clock.clone())
+                    .build()
+                    .expect("job config is valid by construction"),
+            )
+            .await?;
+            jobs.start_poll().await?;
+            Some(jobs)
+        } else {
+            None
+        };
+
         Ok(Self {
             accounts,
             account_sets,
@@ -84,7 +101,17 @@ impl CalaLedger {
             velocities,
             pool,
             clock,
+            jobs,
         })
+    }
+
+    /// Gracefully stop the hosted background-job runtime (if enabled),
+    /// giving in-flight jobs a chance to persist their state.
+    pub async fn shutdown(&self) -> Result<(), LedgerError> {
+        if let Some(jobs) = &self.jobs {
+            jobs.shutdown().await?;
+        }
+        Ok(())
     }
 
     pub fn pool(&self) -> &PgPool {
