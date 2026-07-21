@@ -511,162 +511,12 @@ impl AccountSets {
             .await
     }
 
-    #[instrument(name = "cala_ledger.account_sets.recalculate_balances", skip(self))]
-    pub async fn recalculate_balances(
-        &self,
-        account_set_id: AccountSetId,
-    ) -> Result<(), AccountSetError> {
-        let mut op = self.repo.begin_op_with_clock(&self.clock).await?;
-        self.recalculate_balances_in_op(&mut op, account_set_id)
-            .await?;
-        op.commit().await?;
-        Ok(())
-    }
-
-    #[instrument(
-        name = "cala_ledger.account_sets.recalculate_balances_in_op",
-        skip(self, op)
-    )]
-    pub async fn recalculate_balances_in_op(
-        &self,
-        op: &mut impl es_entity::AtomicOperation,
-        account_set_id: AccountSetId,
-    ) -> Result<(), AccountSetError> {
-        self.recalculate_balances_batch_in_op(op, &[account_set_id])
-            .await
-    }
-
-    #[instrument(
-        name = "cala_ledger.account_sets.recalculate_balances_batch",
-        skip(self)
-    )]
-    pub async fn recalculate_balances_batch(
-        &self,
-        account_set_ids: &[AccountSetId],
-    ) -> Result<(), AccountSetError> {
-        let mut op = self.repo.begin_op_with_clock(&self.clock).await?;
-        self.recalculate_balances_batch_in_op(&mut op, account_set_ids)
-            .await?;
-        op.commit().await?;
-        Ok(())
-    }
-
-    #[instrument(
-        name = "cala_ledger.account_sets.recalculate_balances_batch_in_op",
-        skip(self, op)
-    )]
-    pub async fn recalculate_balances_batch_in_op(
-        &self,
-        op: &mut impl es_entity::AtomicOperation,
-        account_set_ids: &[AccountSetId],
-    ) -> Result<(), AccountSetError> {
-        if account_set_ids.is_empty() {
-            return Ok(());
-        }
-
-        let sets = self
-            .repo
-            .find_all_in_op::<AccountSet>(&mut *op, account_set_ids)
-            .await?;
-
-        // Recalc is only meaningful for eventually-consistent account sets
-        // (non-EC sets are maintained inline by posters and recalculating
-        // them would race with within-batch `nextval` ordering on the
-        // watermark). Reject any non-EC input up front so callers fail
-        // loudly instead of silently risking a double-count.
-        let account_ids: Vec<AccountId> = account_set_ids.iter().map(AccountId::from).collect();
-        let accounts = self
-            .accounts
-            .find_all_in_op::<Account>(&mut *op, &account_ids)
-            .await?;
-
-        let mut journal_id: Option<JournalId> = None;
-        for id in account_set_ids {
-            let set = sets.get(id).ok_or(AccountSetError::CouldNotFindById(*id))?;
-            let jid = set.values().journal_id;
-            if let Some(expected) = journal_id {
-                if jid != expected {
-                    return Err(AccountSetError::JournalIdMismatch);
-                }
-            } else {
-                journal_id = Some(jid);
-            }
-
-            let account = accounts
-                .get(&AccountId::from(id))
-                .ok_or(AccountSetError::CouldNotFindById(*id))?;
-            if !account.values().config.eventually_consistent {
-                return Err(AccountSetError::CannotRecalculateNonEcSet {
-                    account_set_id: *id,
-                });
-            }
-        }
-
-        let journal_id = journal_id.expect("account_set_ids is non-empty");
-        self.balances
-            .recalculate_account_set_balances_batch_in_op(op, journal_id, account_set_ids)
-            .await?;
-        Ok(())
-    }
-
-    /// Recalculate balances for the given account sets **and** all their
-    /// descendant account sets in a single batch.
-    #[instrument(
-        name = "cala_ledger.account_sets.recalculate_balances_deep",
-        skip(self)
-    )]
-    pub async fn recalculate_balances_deep(
-        &self,
-        account_set_ids: &[AccountSetId],
-    ) -> Result<(), AccountSetError> {
-        let mut op = self.repo.begin_op_with_clock(&self.clock).await?;
-        self.recalculate_balances_deep_in_op(&mut op, account_set_ids)
-            .await?;
-        op.commit().await?;
-        Ok(())
-    }
-
-    #[instrument(
-        name = "cala_ledger.account_sets.recalculate_balances_deep_in_op",
-        skip(self, op)
-    )]
-    pub async fn recalculate_balances_deep_in_op(
-        &self,
-        op: &mut impl es_entity::AtomicOperation,
-        account_set_ids: &[AccountSetId],
-    ) -> Result<(), AccountSetError> {
-        if account_set_ids.is_empty() {
-            return Ok(());
-        }
-
-        // Only walk EC descendants — non-EC descendants are maintained
-        // inline by posters and recalc on them is rejected by
-        // `recalculate_balances_batch_in_op`. Filtering them out here
-        // means a deep walk on a hierarchy that mixes EC and non-EC sets
-        // simply skips the non-EC nodes, instead of erroring.
-        let descendants = self
-            .repo
-            .find_all_ec_descendant_set_ids(&mut *op, account_set_ids)
-            .await?;
-
-        let mut seen: std::collections::HashSet<AccountSetId> =
-            account_set_ids.iter().copied().collect();
-        let mut all_ids: Vec<AccountSetId> = account_set_ids.to_vec();
-        for id in descendants {
-            if seen.insert(id) {
-                all_ids.push(id);
-            }
-        }
-
-        self.recalculate_balances_batch_in_op(op, &all_ids).await
-    }
-
     /// List the ids of all account sets that are marked as
     /// `eventually_consistent`.
     ///
-    /// Intended as a building block for periodic reconciliation jobs that need
-    /// to batch-recalculate balances for EC account sets (e.g. via
-    /// [`Self::recalculate_balances_deep`]).
+    /// EC balances are maintained by the hosted streaming sync; this listing
+    /// remains available for callers that want to audit or monitor the EC
+    /// population.
     #[instrument(
         name = "cala_ledger.account_sets.list_eventually_consistent_ids",
         skip(self)
@@ -709,9 +559,7 @@ impl AccountSets {
     /// account sets that (transitively) contain the given accounts.
     ///
     /// The mapping query already restricts to EC sets in the right journal,
-    /// so this skips the defensive validation of
-    /// [`Self::recalculate_balances_batch_in_op`] and goes straight to the
-    /// watermark-based fold.
+    /// so no defensive validation is needed before the watermark-based fold.
     #[instrument(
         name = "cala_ledger.account_sets.sync_ec_balances_in_op",
         skip(self, op),
@@ -734,7 +582,7 @@ impl AccountSets {
             return Ok(());
         }
         self.balances
-            .recalculate_account_set_balances_batch_in_op(op, journal_id, &set_ids)
+            .fold_member_history_in_op(op, journal_id, &set_ids)
             .await?;
         Ok(())
     }
@@ -778,7 +626,7 @@ impl AccountSets {
                 }
                 for (journal_id, set_ids) in by_journal {
                     self.balances
-                        .recalculate_account_set_balances_batch_in_op(&mut op, journal_id, &set_ids)
+                        .fold_member_history_in_op(&mut op, journal_id, &set_ids)
                         .await?;
                 }
                 op.commit().await?;

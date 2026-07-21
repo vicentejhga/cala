@@ -274,11 +274,11 @@ impl Balances {
     }
 
     #[instrument(
-        name = "cala_ledger.balances.recalculate_account_set_balances_batch_in_op",
+        name = "cala_ledger.balances.fold_member_history_in_op",
         skip(self, op),
         err(level = "warn")
     )]
-    pub(crate) async fn recalculate_account_set_balances_batch_in_op(
+    pub(crate) async fn fold_member_history_in_op(
         &self,
         op: &mut impl es_entity::AtomicOperation,
         journal_id: JournalId,

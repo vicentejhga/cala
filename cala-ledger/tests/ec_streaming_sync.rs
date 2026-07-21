@@ -1,12 +1,13 @@
 //! Convergence tests for the streaming EC balance sync.
 //!
-//! Unlike `ec_recalc_race`, these tests never call `recalculate_balances_*`:
-//! they post transactions and wait for the hosted outbox-driven job to fold
-//! the deltas into the eventually-consistent sets on its own. Covered:
+//! Unlike `ec_sync_race`, these tests are not about contention: they post
+//! transactions and wait for the hosted outbox-driven job to fold the
+//! deltas into the eventually-consistent sets on its own. Covered:
 //! a nested hierarchy converging transitively with continuous (not
 //! one-shot) sync, the first-run bootstrap folding pre-existing history
-//! without replaying the outbox backlog, and a restarted ledger resuming
-//! from its stored checkpoint.
+//! without replaying the outbox backlog, a restarted ledger resuming
+//! from its stored checkpoint, and a full at-least-once replay (rewound
+//! checkpoint) leaving balances untouched.
 
 mod helpers;
 
@@ -14,34 +15,9 @@ use rand::distr::{Alphanumeric, SampleString};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
-use cala_ledger::{account::*, account_set::*, balance::error::BalanceError, tx_template::*, *};
+use cala_ledger::{account::*, account_set::*, tx_template::*, *};
 
-const CONVERGENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-async fn await_settled(
-    cala: &CalaLedger,
-    journal_id: JournalId,
-    account_id: impl Into<AccountId> + std::fmt::Debug + Copy,
-    expected: Decimal,
-) -> anyhow::Result<()> {
-    let usd: Currency = "USD".parse().unwrap();
-    let deadline = std::time::Instant::now() + CONVERGENCE_TIMEOUT;
-    loop {
-        let settled = match cala.balances().find(journal_id, account_id, usd).await {
-            Ok(balance) => balance.settled(),
-            Err(BalanceError::NotFound(..)) => Decimal::ZERO,
-            Err(e) => return Err(e.into()),
-        };
-        if settled == expected {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for {account_id:?} to converge: got {settled}, expected {expected}",
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
+use helpers::{await_settled, CONVERGENCE_TIMEOUT};
 
 /// Poll the sync job's stored checkpoint until it reaches `expected`.
 ///
@@ -390,6 +366,103 @@ async fn sync_resumes_from_checkpoint_after_restart() -> anyhow::Result<()> {
     .await?;
     await_settled(&second, journal.id(), set.id(), dec!(12)).await?;
     await_checkpoint_at_least(&pool, checkpoint + 1).await?;
+
+    second.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_after_checkpoint_rewind_is_idempotent() -> anyhow::Result<()> {
+    let pool = helpers::init_isolated_pool().await?;
+
+    let first = CalaLedger::init(
+        CalaLedgerConfig::builder()
+            .pool(pool.clone())
+            .exec_migrations(false)
+            .build()?,
+    )
+    .await?;
+
+    let journal = first.journals().create(helpers::test_journal()).await?;
+    let sender = first
+        .accounts()
+        .create(new_account("EC replay sender"))
+        .await?;
+    let member = first
+        .accounts()
+        .create(new_account("EC replay member"))
+        .await?;
+    let set = first
+        .account_sets()
+        .create(new_ec_set("EC replay set", journal.id()))
+        .await?;
+    first
+        .account_sets()
+        .add_member(set.id(), member.id())
+        .await?;
+    let tx_code = Alphanumeric.sample_string(&mut rand::rng(), 32);
+    first
+        .tx_templates()
+        .create(helpers::simple_template_with_date_default(&tx_code))
+        .await?;
+
+    post(
+        &first,
+        &tx_code,
+        journal.id(),
+        sender.id(),
+        member.id(),
+        dec!(7),
+    )
+    .await?;
+    post(
+        &first,
+        &tx_code,
+        journal.id(),
+        sender.id(),
+        member.id(),
+        dec!(3),
+    )
+    .await?;
+    await_settled(&first, journal.id(), set.id(), dec!(10)).await?;
+
+    // Drain the stream fully before snapshotting, so the replay below
+    // covers every event the first run already folded.
+    let head = sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(MAX(sequence), 0) FROM cala_persistent_outbox_events",
+    )
+    .fetch_one(&pool)
+    .await?;
+    await_checkpoint_at_least(&pool, head).await?;
+    let usd: cala_ledger::Currency = "USD".parse().unwrap();
+    let before = first.balances().find(journal.id(), set.id(), usd).await?;
+    first.shutdown().await?;
+
+    // Rewind the checkpoint to zero, simulating the worst-case
+    // at-least-once redelivery: the next run re-streams the entire
+    // outbox history.
+    sqlx::query(
+        r#"UPDATE job_executions SET execution_state_json = '{"sequence": 0}' WHERE job_type = 'ec_balance_sync'"#,
+    )
+    .execute(&pool)
+    .await?;
+
+    let second = CalaLedger::init(
+        CalaLedgerConfig::builder()
+            .pool(pool.clone())
+            .exec_migrations(false)
+            .build()?,
+    )
+    .await?;
+    // The replayed folds are watermark-based no-ops; once the checkpoint
+    // catches back up, the balance must be byte-for-byte what it was.
+    await_checkpoint_at_least(&pool, head).await?;
+    let after = second.balances().find(journal.id(), set.id(), usd).await?;
+    assert_eq!(before.settled(), after.settled());
+    assert_eq!(
+        before.details.version, after.details.version,
+        "replay must not create new balance snapshots"
+    );
 
     second.shutdown().await?;
     Ok(())

@@ -312,7 +312,7 @@ async fn list_current_balances_for_account_set() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn list_current_balances_for_eventually_consistent_account_set() -> anyhow::Result<()> {
-    let pool = helpers::init_pool().await?;
+    let pool = helpers::init_isolated_pool().await?;
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
@@ -381,20 +381,32 @@ async fn list_current_balances_for_eventually_consistent_account_set() -> anyhow
     cala.post_transaction(TransactionId::new(), &tx_code, params)
         .await?;
 
-    let ec_before_recalc = cala
+    // The hosted sync folds all currencies of the EC set; wait for both
+    // to catch up with the synchronously maintained inline reference.
+    let inline_btc = cala
         .balances()
-        .list_for_account(
-            journal.id(),
-            AccountId::from(ec_set.id()),
-            all_balances_query(),
-        )
+        .find(journal.id(), inline_set.id(), Currency::BTC)
         .await?;
-    let ec_before_recalc = balances_by_currency(ec_before_recalc);
-    assert!(ec_before_recalc.is_empty());
-
-    cala.account_sets()
-        .recalculate_balances(ec_set.id())
+    let inline_usd = cala
+        .balances()
+        .find(journal.id(), inline_set.id(), Currency::USD)
         .await?;
+    helpers::await_settled_currency(
+        &cala,
+        journal.id(),
+        ec_set.id(),
+        Currency::BTC,
+        inline_btc.settled(),
+    )
+    .await?;
+    helpers::await_settled_currency(
+        &cala,
+        journal.id(),
+        ec_set.id(),
+        Currency::USD,
+        inline_usd.settled(),
+    )
+    .await?;
 
     let ec_balances = cala
         .balances()
@@ -441,5 +453,6 @@ async fn list_current_balances_for_eventually_consistent_account_set() -> anyhow
         assert_balance_amounts_eq(&ec_balances[&currency], &inline_balances[&currency]);
     }
 
+    cala.shutdown().await?;
     Ok(())
 }
