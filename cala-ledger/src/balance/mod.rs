@@ -294,14 +294,49 @@ impl Balances {
             .load_account_set_balances_batch(op, journal_id, &account_ids)
             .await?;
 
-        // Compute min_watermark: minimum across all sets. None if any set has None.
-        let min_watermark = batch_balances
-            .values()
-            .try_fold(None, |acc: Option<i64>, (_, wm)| {
-                let wm = (*wm)?;
-                Some(Some(acc.map_or(wm, |a: i64| a.min(wm))))
-            })
-            .flatten();
+        // Partition by watermark presence. A set that has never been folded
+        // (no current-balance row, or a row without a watermark) needs its
+        // members' full history; batching it with incremental sets would
+        // either drag the whole batch's min_watermark down to None
+        // (re-fetching history the other sets already folded) or — worse —
+        // let another set's higher watermark clip the fresh set's older
+        // history out of the fetch entirely. Folding the two groups
+        // separately keeps the incremental window tight and the fresh fetch
+        // complete.
+        let (fresh, incremental): (Vec<AccountSetId>, Vec<AccountSetId>) =
+            account_set_ids.iter().copied().partition(|set_id| {
+                !matches!(
+                    batch_balances.get(&AccountId::from(set_id)),
+                    Some((_, Some(_)))
+                )
+            });
+
+        for partition in [fresh, incremental] {
+            if partition.is_empty() {
+                continue;
+            }
+            self.fold_partition_in_op(op, journal_id, &partition, &batch_balances)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn fold_partition_in_op(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+        journal_id: JournalId,
+        account_set_ids: &[AccountSetId],
+        batch_balances: &HashMap<AccountId, AccountSetBalanceState>,
+    ) -> Result<(), BalanceError> {
+        let account_ids: Vec<AccountId> = account_set_ids.iter().map(AccountId::from).collect();
+
+        // Minimum watermark across the partition; None only for the fresh
+        // partition, where every set needs full member history anyway.
+        let min_watermark = account_ids
+            .iter()
+            .filter_map(|account_id| batch_balances.get(account_id).and_then(|(_, wm)| *wm))
+            .min();
 
         let new_history = self
             .repo
