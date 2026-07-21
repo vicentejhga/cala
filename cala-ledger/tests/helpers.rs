@@ -21,6 +21,40 @@ pub async fn init_pool_with(
     Ok(pool)
 }
 
+/// Create a brand-new database on the `PG_CON` server and return a pool
+/// connected to it.
+///
+/// Most tests share the `PG_CON` database, which also means they share the
+/// hosted background-job runtime state: any test process can claim the
+/// unique ec-sync job and, if it exits uncleanly, the claim is only
+/// reclaimed after the poller's lost-job interval. Tests that need to
+/// observe the job's behavior deterministically (and without replaying the
+/// shared outbox backlog) should run against their own database.
+pub async fn init_isolated_pool() -> anyhow::Result<sqlx::PgPool> {
+    use std::str::FromStr;
+    let pg_con = std::env::var("PG_CON").unwrap();
+    let db_name = format!(
+        "cala_it_{}",
+        Alphanumeric
+            .sample_string(&mut rand::rng(), 12)
+            .to_lowercase()
+    );
+    let admin = sqlx::PgPool::connect(&pg_con).await?;
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    let opts = sqlx::postgres::PgConnectOptions::from_str(&pg_con)?.database(&db_name);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(opts)
+        .await?;
+    // The crate's own migrations dir already vendors the job-crate setup
+    // (mirroring `setup-db-dev`); appending `include_job_migrations` here
+    // would duplicate its version number and fail on an empty database.
+    sqlx::migrate!().run(&pool).await?;
+    Ok(pool)
+}
+
 pub fn test_journal() -> NewJournal {
     let name = Alphanumeric.sample_string(&mut rand::rng(), 32);
     NewJournal::builder()

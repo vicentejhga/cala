@@ -1,3 +1,4 @@
+mod ec_sync;
 mod entity;
 pub mod error;
 mod repo;
@@ -9,6 +10,7 @@ use tracing::instrument;
 
 use crate::{account::*, balance::*, outbox::*, primitives::JournalId};
 
+pub(crate) use ec_sync::EcSyncHandler;
 pub use entity::*;
 use error::*;
 use repo::*;
@@ -701,6 +703,40 @@ impl AccountSets {
         self.repo
             .fetch_mappings_in_op(op, journal_id, account_ids)
             .await
+    }
+
+    /// Fold any outstanding member history into the eventually-consistent
+    /// account sets that (transitively) contain the given accounts.
+    ///
+    /// The mapping query already restricts to EC sets in the right journal,
+    /// so this skips the defensive validation of
+    /// [`Self::recalculate_balances_batch_in_op`] and goes straight to the
+    /// watermark-based fold.
+    #[instrument(
+        name = "cala_ledger.account_sets.sync_ec_balances_in_op",
+        skip(self, op),
+        err(level = "warn")
+    )]
+    pub(crate) async fn sync_ec_balances_in_op(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+        journal_id: JournalId,
+        account_ids: &[AccountId],
+    ) -> Result<(), AccountSetError> {
+        let mappings = self
+            .repo
+            .fetch_ec_mappings_in_op(&mut *op, journal_id, account_ids)
+            .await?;
+        let mut set_ids: Vec<AccountSetId> = mappings.into_values().flatten().collect();
+        set_ids.sort_unstable();
+        set_ids.dedup();
+        if set_ids.is_empty() {
+            return Ok(());
+        }
+        self.balances
+            .recalculate_account_set_balances_batch_in_op(op, journal_id, &set_ids)
+            .await?;
+        Ok(())
     }
 }
 

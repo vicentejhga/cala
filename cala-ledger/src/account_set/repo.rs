@@ -856,6 +856,44 @@ impl AccountSetRepo {
         Ok(mappings)
     }
 
+    /// Like [`fetch_mappings_in_op`](Self::fetch_mappings_in_op), but restricted
+    /// to sets whose backing account is `eventually_consistent = TRUE` — the
+    /// sets that posters skip and out-of-band catch-up must fold.
+    #[instrument(
+        name = "account_set.fetch_ec_mappings_in_op",
+        skip_all,
+        err(level = "warn")
+    )]
+    pub async fn fetch_ec_mappings_in_op(
+        &self,
+        op: impl es_entity::IntoOneTimeExecutor<'_>,
+        journal_id: JournalId,
+        account_ids: &[AccountId],
+    ) -> Result<HashMap<AccountId, Vec<AccountSetId>>, AccountSetError> {
+        let rows = op.into_executor().fetch_all(sqlx::query!(
+            r#"
+          SELECT m.account_set_id AS "set_id!: AccountSetId", m.member_account_id AS "account_id!: AccountId"
+          FROM cala_account_set_member_accounts m
+          JOIN cala_account_sets s
+          ON m.account_set_id = s.id AND s.journal_id = $1
+          JOIN cala_accounts a
+          ON a.id = m.account_set_id AND a.eventually_consistent = TRUE
+          WHERE m.member_account_id = ANY($2)
+          "#,
+            journal_id as JournalId,
+            account_ids as &[AccountId]
+        ))
+        .await?;
+        let mut mappings = HashMap::new();
+        for row in rows {
+            mappings
+                .entry(row.account_id)
+                .or_insert_with(Vec::new)
+                .push(row.set_id);
+        }
+        Ok(mappings)
+    }
+
     pub async fn list_eventually_consistent_ids(
         &self,
         args: es_entity::PaginatedQueryArgs<AccountSetByIdCursor>,
