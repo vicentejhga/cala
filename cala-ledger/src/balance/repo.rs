@@ -21,7 +21,7 @@ use crate::outbox::OutboxPublisher;
 const EC_SET_LOCK_CLASS: i32 = 1;
 
 /// Maximum balance snapshots written per `INSERT` + outbox publish in
-/// [`BalanceRepo::insert_new_snapshots`]. A deep account-set recalc can produce
+/// [`BalanceRepo::insert_new_snapshots`]. A deep account-set fold can produce
 /// one history row per member event; flushing in bounded sub-batches (within
 /// the same transaction) keeps any single statement's working set small so it
 /// cannot OOM-crash a Postgres backend.
@@ -319,15 +319,15 @@ impl BalanceRepo {
     /// - SHARED lock (2-arg `pg_advisory_xact_lock_shared`, classid
     ///   `EC_SET_LOCK_CLASS`) keyed on `account_id`, taken on *every*
     ///   row — leaves and ancestors, EC and non-EC alike. This is the
-    ///   lock that recalcs take EXCLUSIVE on for whichever set they
-    ///   are recalculating; holding SHARED on every ancestor while
-    ///   the poster runs ensures any concurrent recalc on any of them
+    ///   lock that folds take EXCLUSIVE on for whichever set they
+    ///   are folding; holding SHARED on every ancestor while
+    ///   the poster runs ensures any concurrent fold of any of them
     ///   waits for the poster to commit before reading history. That
     ///   in turn lets the watermark be maintained as a side-effect of
     ///   `insert_new_snapshots` (rather than via an explicit advance
     ///   from a "max input seq" computation), because there can be no
     ///   uncommitted-then-committed rows whose seqs sit between the
-    ///   recalc's input max and its output max.
+    ///   fold's input max and its output max.
     /// - FOR_UPDATE lock (1-arg `pg_advisory_xact_lock`) keyed on
     ///   `(journal_id, account_id, currency)`, taken only on non-EC
     ///   rows via `CASE WHEN`. Serializes concurrent posters that
@@ -464,16 +464,26 @@ impl BalanceRepo {
     /// invariant (see the `balance` module doc) is carried entirely by
     /// posters' SHARED ancestor locks vs the fold's EXCLUSIVE set
     /// locks; this guard writes no history, and a member admitted here
-    /// is guaranteed history-free, so any entry it receives later gets
-    /// a seq strictly greater than every watermark computed before the
-    /// membership committed — a concurrent fold has nothing to clip.
+    /// is guaranteed history-free, so entries posted with mappings
+    /// fetched *after* this membership commits get seqs strictly
+    /// greater than any watermark computed before it — a concurrent
+    /// fold has nothing of theirs to clip. (Posters that fetched their
+    /// mappings before the membership committed are the pre-existing
+    /// stale-mappings gap described in the module doc; holding the
+    /// parent lock here did not cover it, since the guard's locks are
+    /// released when the membership commits.)
     /// Locking the parent would also reintroduce a deadlock: a
     /// transaction issuing several `add_member_in_op` calls accumulates
     /// parent locks across statements in caller-chosen order, which can
     /// invert against the fold's single canonically-ordered batch
     /// acquisition. With only the member locked, every multi-key
     /// acquirer of set-account locks (posters, fold) is a single sorted
-    /// statement, so lock-order inversion is impossible by construction.
+    /// statement, so inversion *among those* is impossible by
+    /// construction. The single member lock taken here can still form a
+    /// cross-order wait with a poster's combined acquisition; any such
+    /// cycle is detected by Postgres and the losing side safely retries
+    /// (this guard's transaction has written nothing yet, and the
+    /// fold's replay from an unadvanced checkpoint is idempotent).
     #[instrument(
         name = "cala_ledger.balances.member_has_balance_history_in_op",
         skip_all,
@@ -528,7 +538,7 @@ impl BalanceRepo {
         );
 
         // Flush in bounded sub-batches within the caller's transaction so a
-        // single set's recalc (which can emit one history row per member event)
+        // single set's fold (which can emit one history row per member event)
         // never becomes one multi-million-row INSERT + outbox publish large
         // enough to OOM-crash a Postgres backend. Each sub-batch is a
         // self-contained statement (history insert + current_balances upsert),
@@ -786,5 +796,5 @@ pub(crate) struct MemberBalanceHistoryRow {
 /// Per-account-set balance state: currency balances + watermark.
 pub(crate) type AccountSetBalanceState = (HashMap<Currency, BalanceSnapshot>, Option<i64>);
 
-/// Per-set recalculation state used by `replay_member_deltas_batch`.
-pub(crate) type SetRecalcState = (AccountId, HashMap<Currency, BalanceSnapshot>, Option<i64>);
+/// Per-set fold state used by `replay_member_deltas_batch`.
+pub(crate) type SetFoldState = (AccountId, HashMap<Currency, BalanceSnapshot>, Option<i64>);

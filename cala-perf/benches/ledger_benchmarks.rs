@@ -23,13 +23,18 @@ async fn await_ec_settled(
     account_set_id: AccountSetId,
     expected: Decimal,
 ) {
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
     let usd: Currency = "USD".parse().unwrap();
+    let started = std::time::Instant::now();
     loop {
         match cala.balances().find(journal_id, account_set_id, usd).await {
             Ok(balance) if balance.settled() == expected => return,
             Ok(_) => {}
             Err(BalanceError::NotFound(..)) => {}
             Err(e) => panic!("await_ec_settled: {e}"),
+        }
+        if started.elapsed() > DEADLINE {
+            panic!("await_ec_settled: set {account_set_id} did not reach {expected} within {DEADLINE:?}");
         }
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }

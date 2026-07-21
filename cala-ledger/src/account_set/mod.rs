@@ -231,7 +231,7 @@ impl AccountSets {
     /// Refuse the membership change if `member_id` already has any
     /// `cala_balance_history` row in `journal_id`. Folding existing
     /// balance into a parent set after the fact is unsafe under
-    /// concurrent posters and EC recalcs (the watermark advance can leap
+    /// concurrent posters and EC folds (the watermark advance can leap
     /// past unprocessed history of *other* members), and the symmetric
     /// remove case has no safe unfold path either, so we forbid both.
     ///
