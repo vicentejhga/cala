@@ -39,6 +39,9 @@ use crate::{
 
 use super::AccountSets;
 
+/// Job-type key registered with the `job` crate. `spawn_unique` deduplicates
+/// on this key so at most one runner instance claims the job across all
+/// processes sharing the pool.
 pub(crate) const EC_SYNC_JOB_TYPE: JobType = JobType::new("ec_balance_sync");
 
 /// Upper bound on how many outbox events a single fold transaction may
@@ -54,6 +57,10 @@ struct EcSyncJobState {
     sequence: obix::EventSequence,
 }
 
+/// Factory registered with `job::Jobs` that produces an [`EcSyncJobRunner`]
+/// each time the runtime claims the singleton job. Holds cheap clones of
+/// the outbox handle and the account-set service so every runner shares the
+/// same domain state as the rest of the ledger.
 pub(crate) struct EcSyncJobInitializer {
     outbox: ObixOutbox,
     account_sets: AccountSets,
@@ -161,7 +168,12 @@ impl JobRunner for EcSyncJobRunner {
                                 sequence = event.sequence;
                                 drained += 1;
                             }
-                            Some(Some(obix::out::OutboxEvent::Ephemeral(_))) => {}
+                            Some(Some(obix::out::OutboxEvent::Ephemeral(_))) => {
+                                // Count ephemerals against the batch cap so
+                                // a burst of them can never keep this loop
+                                // spinning indefinitely.
+                                drained += 1;
+                            }
                             Some(None) => stream_ended = true,
                             None => break,
                         }
