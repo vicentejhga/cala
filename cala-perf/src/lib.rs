@@ -30,6 +30,44 @@ pub async fn init_cala() -> anyhow::Result<CalaLedger> {
     Ok(ledger)
 }
 
+/// Create a ledger on a brand-new database on the `PG_CON` server.
+///
+/// The convergence benchmarks depend on the hosted EC sync job, which is
+/// unique per database: on the shared benchmark database any earlier
+/// ledger instance that claimed the job and was dropped without a
+/// shutdown leaves the claim orphaned until the poller's lost-job
+/// interval, and the stream would sit behind the shared outbox backlog.
+/// An isolated database gives each convergence benchmark its own live
+/// job and an empty outbox.
+pub async fn init_isolated_cala() -> anyhow::Result<CalaLedger> {
+    use std::str::FromStr;
+    let pg_con = std::env::var("PG_CON")?;
+    let db_name = format!(
+        "cala_bench_{}",
+        Alphanumeric
+            .sample_string(&mut rand::rng(), 12)
+            .to_lowercase()
+    );
+    let admin = sqlx::PgPool::connect(&pg_con).await?;
+    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    let opts = sqlx::postgres::PgConnectOptions::from_str(&pg_con)?.database(&db_name);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(90)
+        .min_connections(10)
+        .acquire_timeout(std::time::Duration::from_secs(60))
+        .connect_with(opts)
+        .await?;
+    let cala_config = CalaLedgerConfig::builder()
+        .pool(pool)
+        .exec_migrations(true)
+        .build()?;
+    let ledger = CalaLedger::init(cala_config).await?;
+    Ok(ledger)
+}
+
 pub async fn init_journal(cala: &CalaLedger, effective_balances: bool) -> anyhow::Result<Journal> {
     let name = Alphanumeric.sample_string(&mut rand::rng(), 32);
     let new_journal = NewJournal::builder()

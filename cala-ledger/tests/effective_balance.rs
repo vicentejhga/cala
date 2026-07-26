@@ -385,7 +385,7 @@ async fn list_cumulative_balances_for_accounts() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn list_cumulative_balances_for_account_sets() -> anyhow::Result<()> {
-    let pool = helpers::init_pool().await?;
+    let pool = helpers::init_isolated_pool().await?;
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
@@ -528,22 +528,33 @@ async fn list_cumulative_balances_for_account_sets() -> anyhow::Result<()> {
         &recipient_two_usd,
     );
 
-    let ec_before_recalc = cala
+    // The hosted sync folds the EC set's current and effective balances
+    // in the same transaction, so awaiting the current balance also
+    // guarantees the effective rows are visible.
+    let inline_current_btc = cala
         .balances()
-        .effective()
-        .list_cumulative_for_account(
-            journal.id(),
-            AccountId::from(ec_set.id()),
-            date,
-            all_balances_query(),
-        )
+        .find(journal.id(), inline_set.id(), Currency::BTC)
         .await?;
-    let ec_before_recalc = balances_by_currency(ec_before_recalc);
-    assert!(ec_before_recalc.is_empty());
-
-    cala.account_sets()
-        .recalculate_balances(ec_set.id())
+    let inline_current_usd = cala
+        .balances()
+        .find(journal.id(), inline_set.id(), Currency::USD)
         .await?;
+    helpers::await_settled_currency(
+        &cala,
+        journal.id(),
+        ec_set.id(),
+        Currency::BTC,
+        inline_current_btc.settled(),
+    )
+    .await?;
+    helpers::await_settled_currency(
+        &cala,
+        journal.id(),
+        ec_set.id(),
+        Currency::USD,
+        inline_current_usd.settled(),
+    )
+    .await?;
 
     let ec_balances = cala
         .balances()
@@ -563,6 +574,7 @@ async fn list_cumulative_balances_for_account_sets() -> anyhow::Result<()> {
         assert_balance_amounts_eq(&ec_balances[&currency], &inline_balances[&currency]);
     }
 
+    cala.shutdown().await?;
     Ok(())
 }
 
@@ -747,7 +759,7 @@ async fn list_range_balances_for_accounts() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn list_range_balances_for_account_sets() -> anyhow::Result<()> {
-    let pool = helpers::init_pool().await?;
+    let pool = helpers::init_isolated_pool().await?;
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
@@ -920,23 +932,33 @@ async fn list_range_balances_for_account_sets() -> anyhow::Result<()> {
         &recipient_two_usd,
     );
 
-    let ec_before_recalc = cala
+    // The hosted sync folds the EC set's current and effective balances
+    // in the same transaction, so awaiting the current balance also
+    // guarantees the effective rows are visible.
+    let inline_current_btc = cala
         .balances()
-        .effective()
-        .list_in_range_for_account(
-            journal.id(),
-            AccountId::from(ec_set.id()),
-            from,
-            Some(from),
-            all_balances_query(),
-        )
+        .find(journal.id(), inline_set.id(), Currency::BTC)
         .await?;
-    let ec_before_recalc = ranges_by_currency(ec_before_recalc);
-    assert!(ec_before_recalc.is_empty());
-
-    cala.account_sets()
-        .recalculate_balances(ec_set.id())
+    let inline_current_usd = cala
+        .balances()
+        .find(journal.id(), inline_set.id(), Currency::USD)
         .await?;
+    helpers::await_settled_currency(
+        &cala,
+        journal.id(),
+        ec_set.id(),
+        Currency::BTC,
+        inline_current_btc.settled(),
+    )
+    .await?;
+    helpers::await_settled_currency(
+        &cala,
+        journal.id(),
+        ec_set.id(),
+        Currency::USD,
+        inline_current_usd.settled(),
+    )
+    .await?;
 
     let ec_ranges = cala
         .balances()
@@ -957,12 +979,13 @@ async fn list_range_balances_for_account_sets() -> anyhow::Result<()> {
         assert_balance_range_amounts_eq(&ec_ranges[&currency], &inline_ranges[&currency]);
     }
 
+    cala.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn ec_account_set_effective_balance_recalculation() -> anyhow::Result<()> {
-    let pool = helpers::init_pool().await?;
+async fn ec_account_set_effective_balances_converge() -> anyhow::Result<()> {
+    let pool = helpers::init_isolated_pool().await?;
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
@@ -995,7 +1018,7 @@ async fn ec_account_set_effective_balance_recalculation() -> anyhow::Result<()> 
         .unwrap();
     let inline_set = cala.account_sets().create(inline_set).await.unwrap();
 
-    // EC set — effective balances only appear after recalculate
+    // EC set — effective balances folded by the hosted streaming sync
     let ec_set = NewAccountSet::builder()
         .id(AccountSetId::new())
         .name("EC Set")
@@ -1051,23 +1074,13 @@ async fn ec_account_set_effective_balance_recalculation() -> anyhow::Result<()> 
         .await?;
     assert_eq!(inline_d2.settled(), dec!(2580));
 
-    // EC set should have NO effective balance before recalculation
-    assert!(
-        cala.balances()
-            .effective()
-            .find_cumulative(journal.id(), ec_set.id(), Currency::BTC, date2)
-            .await
-            .is_err(),
-        "EC set should not have effective balance before recalculation"
-    );
+    // The fold writes current and effective balances in the same
+    // transaction: once the current BTC balance converges, the
+    // effective rows are visible too.
+    helpers::await_settled_currency(&cala, journal.id(), ec_set.id(), Currency::BTC, dec!(2580))
+        .await?;
 
-    // --- Recalculate ---
-    cala.account_sets()
-        .recalculate_balances(ec_set.id())
-        .await
-        .unwrap();
-
-    // EC set effective balances should now match inline at each date
+    // EC set effective balances must match inline at each date
     let ec_d1 = cala
         .balances()
         .effective()
@@ -1112,23 +1125,7 @@ async fn ec_account_set_effective_balance_recalculation() -> anyhow::Result<()> 
         "USD pending at date2"
     );
 
-    // --- Idempotency: recalculate again should be a no-op ---
-    cala.account_sets()
-        .recalculate_balances(ec_set.id())
-        .await
-        .unwrap();
-    let ec_d2_again = cala
-        .balances()
-        .effective()
-        .find_cumulative(journal.id(), ec_set.id(), Currency::BTC, date2)
-        .await?;
-    assert_eq!(
-        ec_d2.settled(),
-        ec_d2_again.settled(),
-        "should be idempotent"
-    );
-
-    // --- Incremental: post another transaction, recalculate again ---
+    // --- Incremental: post another transaction on an earlier date ---
     let date3 = NaiveDate::from_ymd_opt(2025, 3, 15).unwrap();
     let mut params = Params::new();
     params.insert("journal_id", journal.id());
@@ -1139,10 +1136,8 @@ async fn ec_account_set_effective_balance_recalculation() -> anyhow::Result<()> 
         .await
         .unwrap();
 
-    cala.account_sets()
-        .recalculate_balances(ec_set.id())
-        .await
-        .unwrap();
+    helpers::await_settled_currency(&cala, journal.id(), ec_set.id(), Currency::BTC, dec!(3870))
+        .await?;
 
     // date1 cumulative should still be 1290 (only 1 tx at or before date1)
     let ec_d1_after = cala
@@ -1183,5 +1178,6 @@ async fn ec_account_set_effective_balance_recalculation() -> anyhow::Result<()> 
         .await?;
     assert_eq!(ec_d2_final.settled(), inline_d2_final.settled());
 
+    cala.shutdown().await?;
     Ok(())
 }

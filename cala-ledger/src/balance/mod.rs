@@ -1,27 +1,43 @@
-//! # EC recalc <-> poster ordering invariant
+//! # EC fold <-> poster ordering invariant
 //!
 //! `cala_current_balances.latest_seq` is a watermark meaning
 //! *"member-history up to this seq has been folded into the set
 //! balance"*. It is maintained as a side-effect of `insert_new_snapshots`
 //! (the `ON CONFLICT DO UPDATE` bumps `latest_seq` to `MAX(seq)` of the
 //! rows just inserted), so every poster's write to a non-EC ancestor
-//! advances the ancestor's watermark synchronously, and every recalc on
+//! advances the ancestor's watermark synchronously, and every fold of
 //! an EC set advances that set's watermark to the max seq of the
 //! synthesized snapshots it just wrote.
 //!
 //! Posters take a shared advisory lock on every account they write
-//! (leaves and ancestors, EC and non-EC alike), and recalcs take an
-//! exclusive lock on every set they recalculate (same key space).
+//! (leaves and ancestors, EC and non-EC alike), and folds take an
+//! exclusive lock on every set they fold (same key space).
 //! Shared/shared does not block, so concurrent posters proceed in
 //! parallel; exclusive blocks until all in-flight posters touching the
 //! locked set's members have committed. Under that exclusive lock there
-//! can be no uncommitted poster row whose seq sits between the recalc's
+//! can be no uncommitted poster row whose seq sits between the fold's
 //! input max and its output max — every such poster is either committed
-//! before the recalc reads (and folded in), or blocked at the SHARED
-//! acquisition until the recalc commits (and gets a fresh seq strictly
-//! greater than every seq the recalc consumed). So `MAX(seq)` of the
-//! recalc's output rows is a safe watermark, and the next recalc's
+//! before the fold reads (and folded in), or blocked at the SHARED
+//! acquisition until the fold commits (and gets a fresh seq strictly
+//! greater than every seq the fold consumed). So `MAX(seq)` of the
+//! fold's output rows is a safe watermark, and the next fold's
 //! `seq > latest_seq` filter cannot drop a real row.
+//!
+//! ## Known gap (pre-existing upstream): stale membership mappings
+//!
+//! The argument above assumes a poster holds SHARED on *every* ancestor
+//! of the accounts it writes. That mapping snapshot is taken when the
+//! poster's transaction resolves member->set mappings; if a membership
+//! commits between that fetch and the poster's commit, the poster holds
+//! no SHARED lock on the newly-joined set. A fold of that set in this
+//! window does not block on the poster and can advance the watermark
+//! past the poster's pre-assigned seq — once the poster commits, its
+//! row sits at or below `latest_seq` and the `seq > latest_seq` filter
+//! never folds it. The window (mappings-fetch -> poster-commit) predates
+//! the streaming rework; the retired membership guard's parent lock was
+//! released at membership commit and did not cover it either. Closing
+//! it would require posters to lock their base accounts *before*
+//! fetching mappings, which is out of scope here.
 
 mod account_balance;
 mod cursor;
@@ -256,7 +272,6 @@ impl Balances {
         skip(self, op),
         fields(
             journal_id = %journal_id,
-            parent_account_id = %parent_account_id,
             member_id = %member_id,
         ),
         err(level = "warn")
@@ -265,20 +280,19 @@ impl Balances {
         &self,
         op: &mut impl es_entity::AtomicOperation,
         journal_id: JournalId,
-        parent_account_id: AccountId,
         member_id: AccountId,
     ) -> Result<bool, BalanceError> {
         self.repo
-            .member_has_balance_history_in_op(op, journal_id, parent_account_id, member_id)
+            .member_has_balance_history_in_op(op, journal_id, member_id)
             .await
     }
 
     #[instrument(
-        name = "cala_ledger.balances.recalculate_account_set_balances_batch_in_op",
+        name = "cala_ledger.balances.fold_member_history_in_op",
         skip(self, op),
         err(level = "warn")
     )]
-    pub(crate) async fn recalculate_account_set_balances_batch_in_op(
+    pub(crate) async fn fold_member_history_in_op(
         &self,
         op: &mut impl es_entity::AtomicOperation,
         journal_id: JournalId,
@@ -296,14 +310,49 @@ impl Balances {
             .load_account_set_balances_batch(op, journal_id, &account_ids)
             .await?;
 
-        // Compute min_watermark: minimum across all sets. None if any set has None.
-        let min_watermark = batch_balances
-            .values()
-            .try_fold(None, |acc: Option<i64>, (_, wm)| {
-                let wm = (*wm)?;
-                Some(Some(acc.map_or(wm, |a: i64| a.min(wm))))
-            })
-            .flatten();
+        // Partition by watermark presence. A set that has never been folded
+        // (no current-balance row, or a row without a watermark) needs its
+        // members' full history; batching it with incremental sets would
+        // either drag the whole batch's min_watermark down to None
+        // (re-fetching history the other sets already folded) or — worse —
+        // let another set's higher watermark clip the fresh set's older
+        // history out of the fetch entirely. Folding the two groups
+        // separately keeps the incremental window tight and the fresh fetch
+        // complete.
+        let (fresh, incremental): (Vec<AccountSetId>, Vec<AccountSetId>) =
+            account_set_ids.iter().copied().partition(|set_id| {
+                !matches!(
+                    batch_balances.get(&AccountId::from(set_id)),
+                    Some((_, Some(_)))
+                )
+            });
+
+        for partition in [fresh, incremental] {
+            if partition.is_empty() {
+                continue;
+            }
+            self.fold_partition_in_op(op, journal_id, &partition, &batch_balances)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn fold_partition_in_op(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+        journal_id: JournalId,
+        account_set_ids: &[AccountSetId],
+        batch_balances: &HashMap<AccountId, AccountSetBalanceState>,
+    ) -> Result<(), BalanceError> {
+        let account_ids: Vec<AccountId> = account_set_ids.iter().map(AccountId::from).collect();
+
+        // Minimum watermark across the partition; None only for the fresh
+        // partition, where every set needs full member history anyway.
+        let min_watermark = account_ids
+            .iter()
+            .filter_map(|account_id| batch_balances.get(account_id).and_then(|(_, wm)| *wm))
+            .min();
 
         let new_history = self
             .repo
@@ -320,7 +369,7 @@ impl Balances {
             .await?;
 
         // Build per-set state: (account_id, balances, watermark)
-        let mut set_states: HashMap<AccountSetId, SetRecalcState> = HashMap::new();
+        let mut set_states: HashMap<AccountSetId, SetFoldState> = HashMap::new();
         for (set_id, account_id) in account_set_ids.iter().zip(account_ids.iter()) {
             let (balances, watermark) = batch_balances.get(account_id).cloned().unwrap_or_default();
             set_states.insert(*set_id, (*account_id, balances, watermark));
@@ -354,7 +403,7 @@ impl Balances {
     #[instrument(name = "cala_ledger.balances.replay_member_deltas_batch", skip_all)]
     fn replay_member_deltas_batch(
         journal_id: JournalId,
-        mut set_states: HashMap<AccountSetId, SetRecalcState>,
+        mut set_states: HashMap<AccountSetId, SetFoldState>,
         memberships: &HashMap<AccountId, Vec<AccountSetId>>,
         history: Vec<MemberBalanceHistoryRow>,
     ) -> Vec<BalanceSnapshot> {
@@ -837,7 +886,7 @@ mod tests {
             member_id: AccountId,
             balances: HashMap<Currency, BalanceSnapshot>,
         ) -> (
-            HashMap<AccountSetId, SetRecalcState>,
+            HashMap<AccountSetId, SetFoldState>,
             HashMap<AccountId, Vec<AccountSetId>>,
         ) {
             let account_id = AccountId::from(&set_id);
@@ -1051,7 +1100,7 @@ mod tests {
                 seq: 1,
             }];
 
-            let set_states: HashMap<AccountSetId, SetRecalcState> = [
+            let set_states: HashMap<AccountSetId, SetFoldState> = [
                 (set_a, (AccountId::from(&set_a), HashMap::new(), None)),
                 (set_b, (AccountId::from(&set_b), HashMap::new(), None)),
             ]
@@ -1084,7 +1133,7 @@ mod tests {
             let mut balances = HashMap::new();
             balances.insert(currency, existing);
 
-            let set_states: HashMap<AccountSetId, SetRecalcState> =
+            let set_states: HashMap<AccountSetId, SetFoldState> =
                 std::iter::once((set_id, (account_id, balances, Some(5)))).collect();
             let memberships: HashMap<AccountId, Vec<AccountSetId>> =
                 std::iter::once((member_id, vec![set_id])).collect();
